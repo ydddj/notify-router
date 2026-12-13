@@ -107,7 +107,11 @@ docker compose up -d
 ```
 
 Rollback uses the same commands with the previous version number. Back up the
-`data` directory before migrations or major upgrades.
+`data` directory before migrations or major upgrades. Before applying any
+SQLite schema migration during an upgrade, the service acquires a migration lock
+and uses SQLite's Online Backup API to write a mode-`0600` snapshot under
+`data/db/main.db.backup-v*`, restoring it automatically if migration fails so
+pending deliveries are never lost.
 
 ## Health check
 
@@ -151,6 +155,17 @@ from the console keep working because they carry the console session. Plugin
 workers do not receive `NH_PASSWORD`, `SESSION_SECRET`, `NOTIFY_API_TOKEN` or
 the console session cookie.
 
+In 0.7 and later, plugin workers communicate with the host over a restricted
+Unix Domain Socket (UDS) IPC channel instead of opening the main SQLite
+database directly or receiving channel secrets. Each worker's `WORKDIR` is
+isolated under `/data/plugin-sandbox/<plugin-id>` (with automatic one-time
+migration from legacy `conf/<plugin-id>`), and the supervisor runs health checks
+with automatic restart backoff, crash circuit breaking, and health status
+reporting in `/api/admin/plugins`. Plugin store catalogs using
+`schema_version: 1` also support optional `sha256`, `content_sha256`, and
+`min_core_version` fields; set `PLUGIN_STORE_REQUIRE_SHA256=1` to reject
+sources without integrity digests.
+
 Manual installation remains available:
 
 ```bash
@@ -174,6 +189,17 @@ shared core capability. Manifest schema v2 lets plugins declare capabilities
 such as `monitor.provider`, `task.handler`, `notify.action`, and
 `integration.provider` so features can appear in the appropriate center instead
 of being grouped only by installation package.
+
+## Management console frontend
+
+The web management console under `src/notifyhub/static/` uses zero-build native ES Modules (`<script type="module" src="/static/app.js">`):
+
+- `app.js`: application entry point, global event delegation, authentication/theme wiring, and page registration.
+- `js/core/`: shared runtime modules (`api.js`, `appearance.js`, `constants.js`, `dom.js`, `navigation.js`, `state.js`).
+- `js/components/`: reusable UI primitives (`cards.js`, `delivery_detail.js`, `forms.js`, `modal.js`, `toast.js`).
+- `js/pages/`: 10 domain page modules (`dashboard.js`, `channels.js`, `routes.js`, `templates.js`, `monitors.js`, `tasks.js`, `plugins.js`, `deliveries.js`, `logs.js`, `settings.js`).
+
+Static assets under `/static/` are served with `Cache-Control: no-cache` while preserving `ETag` / `304 Not Modified` conditional negotiation (and `Cache-Control: no-store` on `/`), so updated ESM modules take effect immediately after upgrades without stale browser caches. On the `#plugins` page, installed plugin cards and the plugin logs modal render the supervisor's four health states (`healthy` / 运行中, `restarting` / 重启中, `crashed` / 已熔断, `stopped` / 已停止), `restart_count` tags, and `last_error` diagnostic summaries.
 
 ## Development
 
