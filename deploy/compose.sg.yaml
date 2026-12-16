@@ -1,6 +1,6 @@
 services:
   notify-router:
-    image: ${NOTIFY_IMAGE:-anlostyle/notify-router}:${NOTIFY_VERSION:-0.7.0}
+    image: ${NOTIFY_IMAGE:-anlostyle/notify-router}:${NOTIFY_VERSION:-0.8.0}
     build:
       context: ..
     container_name: notify-router
@@ -15,6 +15,8 @@ services:
       TZ: Asia/Shanghai
       INSTALL_PLUGIN_REQUIREMENTS: "1"
       PLUGIN_TASKS_ENABLED: "${PLUGIN_TASKS_ENABLED:-1}"
+      # 插件 Worker 模式：默认 isolated；在 .env 显式设置 PLUGIN_WORKER_MODE=shared 才启用共享池
+      PLUGIN_WORKER_MODE: "${PLUGIN_WORKER_MODE:-isolated}"
       ADMIN_RESTART_ENABLED: "1"
       COOKIE_SECURE: "1"
       ACCESS_LOG: "0"

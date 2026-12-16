@@ -71,6 +71,22 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 - Mutating migrations acquire a cross-process file lock (`db/.main.db.migrate.lock`) and create an atomic SQLite Online Backup snapshot (`db/main.db.backup-v<from>-to-v<to>-<stamp>`, mode `0600`, retaining the latest 5 copies) beforehand, automatically restoring from that backup if any migration step fails.
 - Legacy `ast.literal_eval` read fallback remains preserved; unparseable or non-dict legacy `plugins.config` values are preserved losslessly as `{"_legacy_raw": "..."}` with warning logs.
 - Existing `/data/conf/config.json`, `/data/conf/notify_template.json`, `/data/conf/appearance.json`, and `/data/plugins/<plugin_id>` remain compatible.
+- `v3` (`task_runs_started_at_index`) is an additive, idempotent migration that only creates `idx_task_runs_started_at ON task_runs(started_at)`; no table or row is rewritten. It goes through the same lock + online backup flow (`main.db.backup-v<from>-to-v3-<stamp>`), so a `0.6.x` database upgrades directly `v1 -> v3` and a `0.7.0` database `v2 -> v3`.
+
+### `task_runs` retention (daily maintenance)
+
+- The daily maintenance job (`Store.maintain()`) now prunes `task_runs` in short batched transactions (at most 5000 rows per batch) and reports the deleted count as `task_runs` in its result.
+- Optional `config.json` keys under `app` (absent keys use defaults; invalid values fall back to defaults; out-of-range values are clamped):
+  - `task_run_retention_days`: default `14`, range `1..365` — runs whose `started_at` is older are deleted.
+  - `task_run_max_per_task`: default `500`, range `50..50000` — per `task_id`, only the newest N runs are kept.
+- Runs still in `running` status more than 1 day after `started_at` are marked `failed` with `error = 'interrupted or timed out'` and `finished_at` set to the maintenance time.
+- After pruning, maintenance runs `PRAGMA optimize` and, only when the database uses `auto_vacuum = INCREMENTAL`, `PRAGMA incremental_vacuum(2000)`. A blocking full `VACUUM` is never run automatically.
+- Maintenance and daily backups finish with `gc.collect()` plus `malloc_trim(0)` on glibc (silently skipped on macOS/musl). The container image sets `MALLOC_ARENA_MAX=2`.
+
+### Host IPC connection model
+
+- The host IPC server uses a bounded thread pool (default 24 workers, override via `NOTIFY_PLUGIN_IPC_MAX_WORKERS`) and HTTP/1.1 keep-alive with a 15 s socket idle timeout; connections beyond capacity are closed instead of spawning unbounded threads. Once in-flight connections reach half of the worker count, responses carry `Connection: close` so idle keep-alive connections cannot starve new ones.
+- Worker-side `IPCStoreClient` reuses one keep-alive `httpx.Client` (`max_connections=2`, `max_keepalive_connections=2`, `keepalive_expiry=10s`; closed in worker lifespan shutdown; keep-alive equals the connection cap on purpose, because httpcore 1.0.x could otherwise close a surplus "idle" connection that was already assigned to another thread and leave that request hanging until `ReadTimeout`). Only idempotent `GET`/`PUT` calls are retried once on a fresh connection after a dropped keep-alive connection; `POST` (notifications, events, task runs) is never retried automatically.
 
 ### Gradual Host UDS IPC & worker sandbox isolation
 
@@ -79,6 +95,18 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 - Existing Plugin Python surface (`Server/server`, `get_plugin_data/get_plugin_config`, `after_setup`, `register_cron_job`, `WXBizMsgCrypt`, and `sdk`) remains unchanged.
 - Worker `WORKDIR` points to `/data/plugin-sandbox/<plugin_id>` (mode `0700`) with a one-time idempotent migration of legacy `/data/conf/<plugin_id>`, while `PLUGIN_DATA_DIR` remains `/data/plugin-data/<plugin_id>`.
 - Hot reload uses graceful scheduler pause/resume (`/__deactivate` / `/__reactivate`) instead of `SIGSTOP`/`SIGCONT`, backed by a watchdog with exponential backoff and a circuit breaker (`health_status`, `restart_count`, `last_error`, exposed via `GET /api/admin/plugins`).
+
+### Shared plugin worker pool (opt-in)
+
+- `PLUGIN_WORKER_MODE` defaults to `isolated`; behaviour is unchanged unless it is explicitly set to `shared`. Invalid values log a warning and fall back to `isolated`.
+- Placement priority: runtime forced isolation after pool crash-loop degrade > `config.json` `app.plugin_worker_overrides` (keyed by plugin directory id or manifest id) > `manifest.json` `"worker": "isolated"` > non-empty `requirements.txt` (any non-comment line) > `PLUGIN_WORKER_MODE`. A manifest value of `"shared"` is ignored (no self-escalation).
+- Pool members with overlapping `plugin_id` / manifest `id` / import package name: the first in directory-name order stays pooled, later ones run isolated with a warning.
+- The pool worker runs `python -m notifyhub.plugin_worker --socket … --pool-config <socket_dir>/pool-<pool_id>-<nonce>.json`; the config file is `0600`, contains no tokens and is removed when the pool stops. Per-plugin IPC tokens are passed only via `NOTIFY_PLUGIN_POOL_TOKENS_JSON` (popped by the worker on start). `NH_PASSWORD`, `NH_USER`, `SESSION_SECRET`, `NOTIFY_API_TOKEN`, `NOTIFY_PLUGIN_IPC_TOKEN`, `PLUGIN_ID` and `PLUGIN_DATA_DIR` are not inherited. Pool `WORKDIR` is `/data/plugin-pool-sandbox/<pool_id>` (mode `0700`) containing only per-plugin `conf/<id>` and `plugin-data/<id>` links.
+- Blue/green reload: candidate pool → deactivate old pool members → activate candidate members → swap → terminate old pool and revoke its tokens by value (tokens of the new pool for the same `plugin_id` stay valid). If the target plugin (or any previously running member) fails to load or activate, the old pool is reactivated and the error propagates so the plugin store rolls back the directory.
+- `stop(plugin_id)` for a pooled plugin deactivates only that plugin (routes return `503`, jobs paused) and revokes its token; the pool is rebuilt without it once its directory is removed (uninstall), and terminated when no running members remain.
+- Pool watchdog: process exit or repeated `/__health` failures restart the pool with exponential backoff; `PLUGIN_POOL_DEGRADE_AFTER` (default `2`) crashes within `PLUGIN_CIRCUIT_WINDOW` split all members into isolated workers for the rest of the process lifetime, each with its own circuit breaker.
+- Pool logs are split by the `[plugin:<id>] ` prefix; unprefixed lines go to the pool buffer and are copied to every member log with a `[shared] ` marker. `PluginSupervisor.status()` keeps its five fields; `worker_info()` and `GET /api/admin/plugins` add `worker_mode` (`shared` / `isolated`, `builtin` for built-ins) and `pool_id`.
+- SDK `record_monitor` / `record_event` resolve the plugin id as explicit argument > current pool plugin context > `PLUGIN_ID` > `"plugin"`.
 
 ### Plugin store `schema_version: 1` integrity extensions
 
